@@ -1,0 +1,85 @@
+# Public checks: every push and pull request is built and tested on macOS, Windows and Linux.
+# Nothing is uploaded - official signed installers are made separately by Knightsnare.
+name: Build and test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ macos-latest, windows-latest, ubuntu-22.04 ]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfreetype6-dev libfontconfig1-dev libx11-dev libxrandr-dev \
+            libxinerama-dev libxcursor-dev libxcomposite-dev libxext-dev libgl1-mesa-dev xvfb python3-numpy python3-scipy
+
+      - name: Configure
+        run: |
+          if [ "$RUNNER_OS" == "Windows" ]; then
+            cmake -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DKNIGHT_HOST_TEST=ON
+          else
+            cmake -B build -DCMAKE_BUILD_TYPE=Release -DKNIGHT_HOST_TEST=ON
+          fi
+
+      - name: Build
+        run: cmake --build build --config Release --target KnightStation_VST3 KSHostTest --parallel 4
+
+      - name: Windows - no C++ runtime DLLs needed
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vsw = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem -Recurse "$vsw\VC\Tools\MSVC" -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          $deps = & $dumpbin.FullName /dependents "build/KnightStation_artefacts/Release/VST3/Knight Station.vst3/Contents/x86_64-win/Knight Station.vst3" | Out-String
+          Write-Output $deps
+          if ($deps -match '(?i)msvcp140|vcruntime140|ucrtbase\.dll|api-ms-win-crt') { Write-Error "Plugin depends on the C++ runtime DLLs"; exit 1 }
+
+      - name: Engine tests
+        if: runner.os == 'Linux'
+        run: sh tests/run_all.sh
+
+      - name: Host test (like a DAW)
+        run: |
+          HT=$(find build -type f \( -name KSHostTest -o -name KSHostTest.exe \) -perm -u+x | head -1)
+          [ -z "$HT" ] && HT=$(find build -type f -name KSHostTest.exe | head -1)
+          V="build/KnightStation_artefacts/Release/VST3/Knight Station.vst3"
+          if [ "$RUNNER_OS" == "Linux" ]; then
+            xvfb-run -a "$HT" "$V" --audio      # the editor is covered by pluginval below
+          else
+            "$HT" "$V"                          # audio + editor + removal, with a freeze watchdog
+          fi
+
+      - name: pluginval (strictness 10)
+        run: |
+          V="build/KnightStation_artefacts/Release/VST3/Knight Station.vst3"
+          if [ "$RUNNER_OS" == "Windows" ]; then
+            curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip
+            7z x pv.zip -y > /dev/null
+            ./pluginval.exe --strictness-level 10 --validate-in-process --timeout-ms 300000 --validate "$V"
+          elif [ "$RUNNER_OS" == "macOS" ]; then
+            curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+            unzip -o -q pv.zip
+            ./pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --validate-in-process --timeout-ms 300000 --validate "$V"
+          else
+            curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Linux.zip
+            unzip -o -q pv.zip && chmod +x pluginval
+            xvfb-run -a ./pluginval --strictness-level 10 --validate-in-process --timeout-ms 300000 --validate "$V"
+          fi

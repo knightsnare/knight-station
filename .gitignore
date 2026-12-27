@@ -1,0 +1,13 @@
+build/
+build.log
+JUCE/
+*.log
+.DS_Store
+__pycache__/
+Knight Station Installer/
+KnightStation_*_Mac.zip
+# signing/notarisation details never go in this repository
+*.env
+*.p12
+*.cer
+*.mobileprovision
